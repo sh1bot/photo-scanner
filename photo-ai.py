@@ -47,7 +47,7 @@ model id are skipped unless --force.
 """
 import argparse, json, math, os, sys, warnings
 
-TOOL = "photo-ai.py/1.0"
+TOOL = "photo-ai.py/1.1"
 MODEL_ID = "grounding-dino-base+blip-base/1"
 DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
 mountains hills buildings houses roof windows doors road street bridge
@@ -207,6 +207,10 @@ def main():
         vocab = DEFAULT_VOCAB
 
     from PIL import Image, ImageOps
+    try:
+        import pillow_heif; pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
     import time
     t_boot = time.monotonic()
     print(f"Loading detector ({args.detector}) — model download/load "
