@@ -44,10 +44,15 @@ this stage (the scanner's --merge-ai overwrites the ai section).
 
 Incremental: photos whose sidecar already has ai.model == this run's
 model id are skipped unless --force.
+
+Streaming: the sidecar walk runs on its own thread and tagging starts
+on its first finds, overlapping the walk and the detector load; the
+skip census (non-keeper / already tagged / undecodable) is therefore
+reported at the end of the run instead of up front.
 """
 import argparse, json, math, os, sys, warnings
 
-TOOL = "photo-ai.py/1.1"
+TOOL = "photo-ai.py/1.2"
 MODEL_ID = "grounding-dino-base+blip-base/1"
 DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
 mountains hills buildings houses roof windows doors road street bridge
@@ -211,60 +216,66 @@ def main():
         import pillow_heif; pillow_heif.register_heif_opener()
     except ImportError:
         pass
-    import time
+    import queue, threading, time
+    model_id = MODEL_ID if args.detector == "grounding-dino" else "stub/1"
+    jobs_q = queue.Queue()
+    walk = {"n_sidecars": 0, "n_keeper": 0, "n_tagged": 0, "n_decode": 0,
+            "decode_errors": {}, "queued": 0, "done": False,
+            "stopped_early": False, "error": None}
+
+    def walk_sidecars():
+        """Producer: walk sidecars, apply the skip filters, queue jobs.
+
+        Runs on its own thread so tagging starts on the first finds
+        instead of waiting for a full census; the detector load on the
+        main thread overlaps the walk too. A job queued here is final:
+        every filter is a per-sidecar decision, so nothing later in the
+        walk can revoke it."""
+        try:
+            for dirpath, _d, files in os.walk(args.root):
+                _d[:] = [d for d in _d if d != ".sidecar-purgatory"]
+                for f in sorted(files):
+                    if not f.endswith(".meta.json"):
+                        continue
+                    walk["n_sidecars"] += 1
+                    sp = os.path.join(dirpath, f)
+                    try: sc = json.load(open(sp, encoding="utf-8"))
+                    except Exception: continue
+                    if not args.all:
+                        cr = sc.get("crossrefs", {})
+                        if "variant_group" in cr and not cr.get("is_keeper"):
+                            walk["n_keeper"] += 1; continue
+                    if not args.force and \
+                            (sc.get("ai") or {}).get("model") == model_id:
+                        walk["n_tagged"] += 1; continue
+                    err = sc.get("image", {}).get("decode_error")
+                    if err:
+                        walk["n_decode"] += 1
+                        key = err.split(":")[0]
+                        de = walk["decode_errors"]
+                        de[key] = de.get(key, 0) + 1
+                        continue
+                    if args.limit and walk["queued"] >= args.limit:
+                        walk["stopped_early"] = True
+                        return
+                    jobs_q.put((sp[:-len(".meta.json")], sc))
+                    walk["queued"] += 1
+        except Exception as e:
+            walk["error"] = e
+        finally:
+            walk["done"] = True
+            jobs_q.put(None)
+
+    print(f"Scanning sidecars under {args.root} — tagging starts as "
+          f"jobs are found…", flush=True)
+    walker = threading.Thread(target=walk_sidecars, daemon=True)
+    walker.start()
     t_boot = time.monotonic()
     print(f"Loading detector ({args.detector}) — model download/load "
           f"can take a while on first run…", flush=True)
     detector = (StubDetector() if args.detector == "stub"
                 else GroundingDinoDetector())
-    model_id = MODEL_ID if args.detector == "grounding-dino" else "stub/1"
-    print(f"Detector ready in {time.monotonic() - t_boot:.0f}s; "
-          f"scanning sidecars under {args.root}…", flush=True)
-
-    jobs = []
-    n_sidecars = n_keeper = n_tagged = n_decode = 0
-    decode_errors = {}
-    walk_state = {"t_last": time.monotonic()}
-    for dirpath, _d, files in os.walk(args.root):
-        _d[:] = [d for d in _d if d != ".sidecar-purgatory"]
-        for f in sorted(files):
-            if not f.endswith(".meta.json"):
-                continue
-            n_sidecars += 1
-            t_now = time.monotonic()
-            if t_now - walk_state["t_last"] >= 5:
-                walk_state["t_last"] = t_now
-                print(f"  …{n_sidecars} sidecars read, "
-                      f"{len(jobs)} to tag so far", flush=True)
-            sp = os.path.join(dirpath, f)
-            try: sc = json.load(open(sp, encoding="utf-8"))
-            except Exception: continue
-            if not args.all:
-                cr = sc.get("crossrefs", {})
-                if "variant_group" in cr and not cr.get("is_keeper"):
-                    n_keeper += 1; continue
-            if not args.force and (sc.get("ai") or {}).get("model") == model_id:
-                n_tagged += 1; continue
-            err = sc.get("image", {}).get("decode_error")
-            if err:
-                n_decode += 1
-                key = err.split(":")[0]
-                decode_errors[key] = decode_errors.get(key, 0) + 1
-                continue
-            photo = sp[:-len(".meta.json")]
-            jobs.append((photo, sc))
-    print(f"Sidecars found: {n_sidecars} · skipped: {n_keeper} non-keeper, "
-          f"{n_tagged} already tagged by this model, "
-          f"{n_decode} undecodable", flush=True)
-    if decode_errors:
-        print("  decode errors: " + ", ".join(
-            f"{k} ×{v}" for k, v in sorted(decode_errors.items())))
-        print("  (HEIC/RAW usually means the decoder is missing on this "
-              "machine: pip install pillow-heif, then re-run the scanner "
-              "with --redo decode)")
-    if args.limit:
-        jobs = jobs[:args.limit]
-    print(f"AI stage: {len(jobs)} photos to tag "
+    print(f"Detector ready in {time.monotonic() - t_boot:.0f}s "
           f"({args.detector}, model {model_id})", flush=True)
 
     n = 0
@@ -277,21 +288,28 @@ def main():
         s = int(max(0, s)); h, r = divmod(s, 3600)
         m, s2 = divmod(r, 60)
         return f"{h}:{m:02d}:{s2:02d}" if h else f"{m}:{s2:02d}"
-    def progress():
+    def progress(final=False):
         t_now = time.monotonic()
-        if t_now - state["t_last"] < 5 and done != len(jobs):
+        if not final and t_now - state["t_last"] < 5:
             return
         state["t_last"] = t_now
         elapsed = t_now - t_start
         rate = done / elapsed if elapsed else 0
-        eta = (len(jobs) - done) / rate if rate else 0
         n_err = sum(errors.values())
-        print(f"  {done}/{len(jobs)} ({100.0 * done / len(jobs):.1f}%)"
+        found = (f"{walk['queued']} found" if walk["done"] else
+                 f"{walk['queued']} found so far, walk in progress")
+        eta = (f" · ETA {fd((walk['queued'] - done) / rate)}"
+               if walk["done"] and rate else "")
+        print(f"  {done} attempted ({found})"
               f" · {n} tagged, {n_err} skipped"
-              f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}"
-              f" · ETA {fd(eta)}", flush=True)
+              f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}{eta}",
+              flush=True)
     with open(args.out, "w", encoding="utf-8") as fh:
-        for photo, sc in jobs:
+        while True:
+            item = jobs_q.get()
+            if item is None:
+                break
+            photo, sc = item
             try:
                 with Image.open(photo) as img:
                     img = ImageOps.exif_transpose(img).convert("RGB")
@@ -315,12 +333,30 @@ def main():
             n += 1
             done += 1
             progress()
+    progress(final=True)
+    walker.join()
+    print(f"Sidecars found: {walk['n_sidecars']} · skipped: "
+          f"{walk['n_keeper']} non-keeper, "
+          f"{walk['n_tagged']} already tagged by this model, "
+          f"{walk['n_decode']} undecodable"
+          + (" (walk stopped early: --limit reached)"
+             if walk["stopped_early"] else ""), flush=True)
+    if walk["decode_errors"]:
+        print("  decode errors: " + ", ".join(
+            f"{k} ×{v}" for k, v in
+            sorted(walk["decode_errors"].items())))
+        print("  (HEIC/RAW usually means the decoder is missing on this "
+              "machine: pip install pillow-heif, then re-run the scanner "
+              "with --redo decode)")
     if errors:
         print("Skipped with errors:")
         for k, v in sorted(errors.items(), key=lambda kv: -kv[1]):
             print(f"  ×{v}  {k}")
     print(f"AI stage: wrote {n} records to {args.out}; "
           f"merge with: python3 photo-scan.py {args.root} --merge-ai {args.out}")
+    if walk["error"] is not None:
+        sys.exit(f"sidecar walk failed partway: {walk['error']} "
+                 f"(the records written above are valid but incomplete)")
 
 if __name__ == "__main__":
     main()
