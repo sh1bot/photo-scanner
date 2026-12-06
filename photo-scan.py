@@ -91,7 +91,7 @@ try:
 except ImportError:
     pass
 
-TOOL = "photo-scan.py/1.6"
+TOOL = "photo-scan.py/1.9"
 SCHEMA = "photo-sidecar/1"
 STAGE_VERSIONS = {"file": 1, "decode": 1, "exif": 1, "google": 1, "resolve": 1}
 STAGE_ORDER = ["file", "decode", "exif", "google", "resolve"]
@@ -833,14 +833,24 @@ def group_pass(root, pdir=None):
 # ---------------- merges ----------------
 
 def merge_ai(root, ai_file):
+    with open(ai_file, encoding="utf-8") as fh:
+        total = sum(1 for line in fh if line.strip())
+    print(f"{TOOL} — merging {total} AI records from {ai_file} "
+          f"into {root}…", flush=True)
     n = 0
     n_rec = 0
     missing = []
+    t_last = time.monotonic()
     for line in open(ai_file, encoding="utf-8"):
         line = line.strip()
         if not line: continue
         rec = json.loads(line)
         n_rec += 1
+        t_now = time.monotonic()
+        if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
+            t_last = t_now
+            print(f"  merge: {n_rec}/{total} records processed, "
+                  f"{n} sidecars updated…", flush=True)
         sp = sidecar_path(os.path.join(root, rec["file"]))
         if not os.path.exists(sp):
             missing.append(rec["file"]); continue
@@ -863,11 +873,23 @@ def merge_ai(root, ai_file):
             print(f"    {f}")
 
 def merge_source(root, name, src_file):
+    with open(src_file, encoding="utf-8") as fh:
+        total = sum(1 for line in fh if line.strip())
+    print(f"{TOOL} — merging {total} '{name}' source records from "
+          f"{src_file} into {root}…", flush=True)
     n = 0
+    n_rec = 0
+    t_last = time.monotonic()
     for line in open(src_file, encoding="utf-8"):
         line = line.strip()
         if not line: continue
         rec = json.loads(line)
+        n_rec += 1
+        t_now = time.monotonic()
+        if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
+            t_last = t_now
+            print(f"  merge: {n_rec}/{total} records processed, "
+                  f"{n} sidecars updated…", flush=True)
         sp = sidecar_path(os.path.join(root, rec["file"]))
         if not os.path.exists(sp): continue
         sc = load_sidecar(sp)
@@ -897,6 +919,7 @@ def parse_stage_list(s):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", action="version", version=TOOL)
     ap.add_argument("root")
     ap.add_argument("--group", action="store_true")
     ap.add_argument("--force", action="store_true",
