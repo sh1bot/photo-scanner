@@ -91,7 +91,51 @@ try:
 except ImportError:
     pass
 
-TOOL = "photo-scan.py/1.9"
+class ProgressLine:
+    """In-place progress reporting.
+
+    tick(text) re-renders the progress line in place — carriage return,
+    flushed, no linefeed — when stdout is a terminal; when piped it
+    falls back to ordinary lines, so logs stay readable. event(text)
+    prints a notable event on its own line: if a progress line is live
+    it is first finalised (the current progress text, terminated with
+    a linefeed), anchoring the event to the state it happened at.
+    finish() finalises a live line without printing anything else; it
+    runs at phase ends and from a top-level finally, so ^C or any
+    exception still leaves the terminal with the last progress state
+    on a completed line. finish() never raises."""
+
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+        self.text = None
+        self.live = False
+
+    def tick(self, text):
+        self.text = text
+        if self.tty:
+            sys.stdout.write("\r" + text + "\x1b[K")
+            sys.stdout.flush()
+            self.live = True
+        else:
+            print(text, flush=True)
+
+    def finish(self):
+        try:
+            if self.live:
+                sys.stdout.write("\r" + (self.text or "") + "\x1b[K\n")
+                sys.stdout.flush()
+                self.live = False
+        except Exception:
+            pass
+
+    def event(self, text):
+        self.finish()
+        print(text, flush=True)
+
+
+PROG = ProgressLine()
+
+TOOL = "photo-scan.py/1.10"
 SCHEMA = "photo-sidecar/1"
 STAGE_VERSIONS = {"file": 1, "decode": 1, "exif": 1, "google": 1, "resolve": 1}
 STAGE_ORDER = ["file", "decode", "exif", "google", "resolve"]
@@ -274,7 +318,7 @@ def _richness(sc):
 
 def sweep_orphans(root, pdir, dry_run):
     """Move sidecars whose photo is gone into purgatory, keyed by hash."""
-    print("Sweeping for orphaned sidecars…", flush=True)
+    PROG.event("Sweeping for orphaned sidecars…")
     moved = 0
     checked = 0
     t_last = time.monotonic()
@@ -288,7 +332,7 @@ def sweep_orphans(root, pdir, dry_run):
             t_now = time.monotonic()
             if t_now - t_last >= 5:
                 t_last = t_now
-                print(f"  sweep: {checked} sidecars checked…", flush=True)
+                PROG.tick(f"  sweep: {checked} sidecars checked…")
             sp = os.path.join(dirpath, f)
             photo = sp[:-len(".meta.json")]
             if os.path.exists(photo):
@@ -300,7 +344,7 @@ def sweep_orphans(root, pdir, dry_run):
             dest = os.path.join(pdir, key + ".meta.json")
             rel = os.path.relpath(photo, root)
             if dry_run:
-                print(f"would move orphan {sp} -> {dest}")
+                PROG.event(f"would move orphan {sp} -> {dest}")
                 moved += 1; continue
             os.makedirs(pdir, exist_ok=True)
             sc.setdefault("provenance", {})["detached_from"] = rel
@@ -326,7 +370,7 @@ def purgatory_lookup(pdir, digest):
 def build_live_index(root, pdir):
     """Map file SHA-256 -> sidecar path for every sidecar still attached
     to an existing photo (richest sidecar wins per hash)."""
-    print("Building live index of existing sidecars…", flush=True)
+    PROG.event("Building live index of existing sidecars…")
     index = {}
     checked = 0
     t_last = time.monotonic()
@@ -340,7 +384,7 @@ def build_live_index(root, pdir):
             t_now = time.monotonic()
             if t_now - t_last >= 5:
                 t_last = t_now
-                print(f"  index: {checked} sidecars read…", flush=True)
+                PROG.tick(f"  index: {checked} sidecars read…")
             sp = os.path.join(dirpath, f)
             if not os.path.exists(sp[:-len(".meta.json")]):
                 continue  # orphan; the sweep's business, not the index's
@@ -630,7 +674,7 @@ def group_pass(root, pdir=None):
     # implementation held every parsed sidecar, plus a set of all
     # candidate pairs, in memory at once; at library scale that is
     # what got the process OOM-killed mid-grouping.
-    print("Grouping: scanning sidecars (light pass)…", flush=True)
+    PROG.event("Grouping: scanning sidecars (light pass)…")
     light = []
     t_last = time.monotonic()
     for dirpath, _d, files in os.walk(root):
@@ -658,10 +702,9 @@ def group_pass(root, pdir=None):
             t_now = time.monotonic()
             if t_now - t_last >= 5:
                 t_last = t_now
-                print(f"  grouping: {len(light)} sidecars scanned…",
-                      flush=True)
-    print(f"Grouping: {len(light)} sidecars scanned; "
-          f"comparing fingerprints…", flush=True)
+                PROG.tick(f"  grouping: {len(light)} sidecars scanned…")
+    PROG.event(f"Grouping: {len(light)} sidecars scanned; "
+               f"comparing fingerprints…")
     dsu = DSU()
     by_pixel = {}
     for i, L in enumerate(light):
@@ -686,8 +729,8 @@ def group_pass(root, pdir=None):
                     t_now = time.monotonic()
                     if t_now - t_last >= 5:
                         t_last = t_now
-                        print(f"  grouping: {n_pairs} candidate pairs "
-                              f"checked…", flush=True)
+                        PROG.tick(f"  grouping: {n_pairs} candidate "
+                                  f"pairs checked…")
                 # Already in one group (exact-pixel union, or an
                 # earlier band): no need to measure again. This
                 # replaces the old all-pairs seen-set, which grew
@@ -718,14 +761,14 @@ def group_pass(root, pdir=None):
     changed = 0
     inherited = 0
     meta_inherited = 0
-    print(f"Grouping: writing {len(multi)} variant groups…", flush=True)
+    PROG.event(f"Grouping: writing {len(multi)} variant groups…")
     t_last = time.monotonic()
     for idx, members in enumerate(multi, 1):
         t_now = time.monotonic()
         if t_now - t_last >= 5:
             t_last = t_now
-            print(f"  grouping: {idx - 1}/{len(multi)} groups written…",
-                  flush=True)
+            PROG.tick(f"  grouping: {idx - 1}/{len(multi)} groups "
+                      f"written…")
         gid = f"vg-{idx:05d}"
         ranked = sorted(members, key=rank_key)
         # Pass 2: full sidecars for this group's members only.
@@ -822,21 +865,21 @@ def group_pass(root, pdir=None):
                 {"variant_group": gid, "variant_rank": rank,
                  "is_keeper": rank == 0, "variants": others})
             write_json_atomic(light[i]["sp"], sc); changed += 1
-    print(f"Grouping: {len(multi)} variant groups, "
-          f"{sum(len(m) for m in multi)} photos grouped, "
-          f"{changed} sidecars updated (other sections untouched)"
-          + (f"; AI tags inherited by {inherited} new keeper(s)"
-             if inherited else "")
-          + (f"; geo/time inherited by {meta_inherited} keeper(s)"
-             if meta_inherited else ""))
+    PROG.event(f"Grouping: {len(multi)} variant groups, "
+               f"{sum(len(m) for m in multi)} photos grouped, "
+               f"{changed} sidecars updated (other sections untouched)"
+               + (f"; AI tags inherited by {inherited} new keeper(s)"
+                  if inherited else "")
+               + (f"; geo/time inherited by {meta_inherited} keeper(s)"
+                  if meta_inherited else ""))
 
 # ---------------- merges ----------------
 
 def merge_ai(root, ai_file):
     with open(ai_file, encoding="utf-8") as fh:
         total = sum(1 for line in fh if line.strip())
-    print(f"{TOOL} — merging {total} AI records from {ai_file} "
-          f"into {root}…", flush=True)
+    PROG.event(f"{TOOL} — merging {total} AI records from {ai_file} "
+               f"into {root}…")
     n = 0
     n_rec = 0
     missing = []
@@ -849,8 +892,8 @@ def merge_ai(root, ai_file):
         t_now = time.monotonic()
         if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
             t_last = t_now
-            print(f"  merge: {n_rec}/{total} records processed, "
-                  f"{n} sidecars updated…", flush=True)
+            PROG.tick(f"  merge: {n_rec}/{total} records processed, "
+                      f"{n} sidecars updated…")
         sp = sidecar_path(os.path.join(root, rec["file"]))
         if not os.path.exists(sp):
             missing.append(rec["file"]); continue
@@ -861,22 +904,25 @@ def merge_ai(root, ai_file):
         sc.setdefault("stages", {})["ai"] = {
             "tool": rec.get("model", "unknown"), "done_at": now_iso()}
         write_json_atomic(sp, sc); n += 1
-    print(f"AI merge: {n} sidecars updated (all other stages untouched)")
+    PROG.event(f"AI merge: {n} sidecars updated (all other stages "
+               f"untouched)")
     if n_rec == 0:
-        print("  the AI results file contains no records — the photo-ai "
-              "run that produced it tagged nothing (check its output)")
+        PROG.event("  the AI results file contains no records — the "
+                   "photo-ai run that produced it tagged nothing "
+                   "(check its output)")
     elif missing:
-        print(f"  {len(missing)} of {n_rec} records matched no sidecar "
-              f"under {root} — the merge root must be the same folder "
-              f"you gave photo-ai as its root. First unmatched:")
+        PROG.event(f"  {len(missing)} of {n_rec} records matched no "
+                   f"sidecar under {root} — the merge root must be the "
+                   f"same folder you gave photo-ai as its root. "
+                   f"First unmatched:")
         for f in missing[:3]:
-            print(f"    {f}")
+            PROG.event(f"    {f}")
 
 def merge_source(root, name, src_file):
     with open(src_file, encoding="utf-8") as fh:
         total = sum(1 for line in fh if line.strip())
-    print(f"{TOOL} — merging {total} '{name}' source records from "
-          f"{src_file} into {root}…", flush=True)
+    PROG.event(f"{TOOL} — merging {total} '{name}' source records "
+               f"from {src_file} into {root}…")
     n = 0
     n_rec = 0
     t_last = time.monotonic()
@@ -888,8 +934,8 @@ def merge_source(root, name, src_file):
         t_now = time.monotonic()
         if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
             t_last = t_now
-            print(f"  merge: {n_rec}/{total} records processed, "
-                  f"{n} sidecars updated…", flush=True)
+            PROG.tick(f"  merge: {n_rec}/{total} records processed, "
+                      f"{n} sidecars updated…")
         sp = sidecar_path(os.path.join(root, rec["file"]))
         if not os.path.exists(sp): continue
         sc = load_sidecar(sp)
@@ -903,8 +949,9 @@ def merge_source(root, name, src_file):
                                    "done_at": now_iso(),
                                    "signature": "sources"}
         write_json_atomic(sp, sc); n += 1
-    print(f"Source merge '{name}': {n} sidecars updated, resolve re-run "
-          f"for those photos only; no image stage was touched")
+    PROG.event(f"Source merge '{name}': {n} sidecars updated, resolve "
+               f"re-run for those photos only; no image stage was "
+               f"touched")
 
 # ---------------- main ----------------
 
@@ -949,21 +996,21 @@ def main():
             else os.path.join(root, PURGATORY_NAME)
         n_orphan = sweep_orphans(root, pdir, args.dry_run)
         if n_orphan:
-            print(f"Purgatory: {n_orphan} orphaned sidecar(s) swept to "
-                  f"{pdir}")
+            PROG.event(f"Purgatory: {n_orphan} orphaned sidecar(s) "
+                       f"swept to {pdir}")
     index = {} if args.dry_run else build_live_index(root, pdir)
     if index:
-        print(f"Live index: {len(index)} hashed sidecars available "
-              f"for adoption")
+        PROG.event(f"Live index: {len(index)} hashed sidecars available "
+                   f"for adoption")
     # Counting pass (names only, no file reads) so progress has a total.
-    print("Counting photos…", flush=True)
+    PROG.event("Counting photos…")
     total = 0
     for dirpath, _dirs, files in os.walk(root):
         if pdir and os.path.abspath(dirpath) == pdir:
             _dirs[:] = []; continue
         total += sum(1 for f in files
                      if os.path.splitext(f)[1].lower() in IMAGE_EXTS)
-    print(f"Scanning {total} photos under {root} …", flush=True)
+    PROG.event(f"Scanning {total} photos under {root} …")
     n_write = n_skip = n_video = n_adopt = 0
     decode_errors = {}
     n_done = 0
@@ -988,7 +1035,7 @@ def main():
             if ext not in IMAGE_EXTS or f.endswith(".meta.json"):
                 continue
             if args.dry_run:
-                print("would scan", path); n_write += 1; continue
+                PROG.event(f"would scan {path}"); n_write += 1; continue
             r, derr = scan_one(path, dir_jsons, album_title, redo, only,
                                pdir=pdir, root=root, index=index)
             if derr:
@@ -1007,25 +1054,29 @@ def main():
                 elapsed = t_now - t_start
                 rate = n_done / elapsed if elapsed else 0
                 eta = (total - n_done) / rate if rate else 0
-                print(f"  {n_done}/{total} ({100.0 * n_done / total:.1f}%)"
-                      f" · {n_write} updated, {n_skip} skipped"
-                      f" · {rate:.0f} photos/s"
-                      f" · elapsed {fmt_dur(elapsed)}"
-                      f" · ETA {fmt_dur(eta)}", flush=True)
+                PROG.tick(f"  {n_done}/{total} "
+                          f"({100.0 * n_done / total:.1f}%)"
+                          f" · {n_write} updated, {n_skip} skipped"
+                          f" · {rate:.0f} photos/s"
+                          f" · elapsed {fmt_dur(elapsed)}"
+                          f" · ETA {fmt_dur(eta)}")
                 t_last = t_now
     n_err = sum(decode_errors.values())
-    print(f"Scan: {n_write} sidecars updated ({n_adopt} adopted by "
-          f"hash), {n_skip} unchanged/skipped, "
-          f"{n_err} undecodable, {n_video} videos skipped")
+    PROG.event(f"Scan: {n_write} sidecars updated ({n_adopt} adopted by "
+               f"hash), {n_skip} unchanged/skipped, "
+               f"{n_err} undecodable, {n_video} videos skipped")
     if decode_errors:
-        print("  decode failures: " + ", ".join(
+        PROG.event("  decode failures: " + ", ".join(
             f"{k} ×{v}" for k, v in sorted(decode_errors.items())))
         if "UnidentifiedImageError" in decode_errors:
-            print("  UnidentifiedImageError usually means a missing "
-                  "codec (HEIC): pip install pillow-heif, then re-run "
-                  "with --redo decode")
+            PROG.event("  UnidentifiedImageError usually means a missing "
+                       "codec (HEIC): pip install pillow-heif, then "
+                       "re-run with --redo decode")
     if args.group and not args.dry_run:
         group_pass(root, pdir)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        PROG.finish()

@@ -52,7 +52,51 @@ reported at the end of the run instead of up front.
 """
 import argparse, json, math, os, sys, warnings
 
-TOOL = "photo-ai.py/1.2"
+class ProgressLine:
+    """In-place progress reporting.
+
+    tick(text) re-renders the progress line in place — carriage return,
+    flushed, no linefeed — when stdout is a terminal; when piped it
+    falls back to ordinary lines, so logs stay readable. event(text)
+    prints a notable event on its own line: if a progress line is live
+    it is first finalised (the current progress text, terminated with
+    a linefeed), anchoring the event to the state it happened at.
+    finish() finalises a live line without printing anything else; it
+    runs at phase ends and from a top-level finally, so ^C or any
+    exception still leaves the terminal with the last progress state
+    on a completed line. finish() never raises."""
+
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+        self.text = None
+        self.live = False
+
+    def tick(self, text):
+        self.text = text
+        if self.tty:
+            sys.stdout.write("\r" + text + "\x1b[K")
+            sys.stdout.flush()
+            self.live = True
+        else:
+            print(text, flush=True)
+
+    def finish(self):
+        try:
+            if self.live:
+                sys.stdout.write("\r" + (self.text or "") + "\x1b[K\n")
+                sys.stdout.flush()
+                self.live = False
+        except Exception:
+            pass
+
+    def event(self, text):
+        self.finish()
+        print(text, flush=True)
+
+
+PROG = ProgressLine()
+
+TOOL = "photo-ai.py/1.3"
 MODEL_ID = "grounding-dino-base+blip-base/1"
 DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
 mountains hills buildings houses roof windows doors road street bridge
@@ -266,17 +310,17 @@ def main():
             walk["done"] = True
             jobs_q.put(None)
 
-    print(f"Scanning sidecars under {args.root} — tagging starts as "
-          f"jobs are found…", flush=True)
+    PROG.event(f"Scanning sidecars under {args.root} — tagging starts "
+               f"as jobs are found…")
     walker = threading.Thread(target=walk_sidecars, daemon=True)
     walker.start()
     t_boot = time.monotonic()
-    print(f"Loading detector ({args.detector}) — model download/load "
-          f"can take a while on first run…", flush=True)
+    PROG.event(f"Loading detector ({args.detector}) — model "
+               f"download/load can take a while on first run…")
     detector = (StubDetector() if args.detector == "stub"
                 else GroundingDinoDetector())
-    print(f"Detector ready in {time.monotonic() - t_boot:.0f}s "
-          f"({args.detector}, model {model_id})", flush=True)
+    PROG.event(f"Detector ready in {time.monotonic() - t_boot:.0f}s "
+               f"({args.detector}, model {model_id})")
 
     n = 0
     done = 0
@@ -300,10 +344,9 @@ def main():
                  f"{walk['queued']} found so far, walk in progress")
         eta = (f" · ETA {fd((walk['queued'] - done) / rate)}"
                if walk["done"] and rate else "")
-        print(f"  {done} attempted ({found})"
-              f" · {n} tagged, {n_err} skipped"
-              f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}{eta}",
-              flush=True)
+        PROG.tick(f"  {done} attempted ({found})"
+                  f" · {n} tagged, {n_err} skipped"
+                  f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}{eta}")
     with open(args.out, "w", encoding="utf-8") as fh:
         while True:
             item = jobs_q.get()
@@ -320,7 +363,7 @@ def main():
                 key = str(e)[:250]
                 errors[key] = errors.get(key, 0) + 1
                 if errors[key] <= 3:
-                    print(f"  skip {photo}: {e}")
+                    PROG.event(f"  skip {photo}: {e}")
                 done += 1
                 progress()
                 continue
@@ -335,28 +378,32 @@ def main():
             progress()
     progress(final=True)
     walker.join()
-    print(f"Sidecars found: {walk['n_sidecars']} · skipped: "
-          f"{walk['n_keeper']} non-keeper, "
-          f"{walk['n_tagged']} already tagged by this model, "
-          f"{walk['n_decode']} undecodable"
-          + (" (walk stopped early: --limit reached)"
-             if walk["stopped_early"] else ""), flush=True)
+    PROG.event(f"Sidecars found: {walk['n_sidecars']} · skipped: "
+               f"{walk['n_keeper']} non-keeper, "
+               f"{walk['n_tagged']} already tagged by this model, "
+               f"{walk['n_decode']} undecodable"
+               + (" (walk stopped early: --limit reached)"
+                  if walk["stopped_early"] else ""))
     if walk["decode_errors"]:
-        print("  decode errors: " + ", ".join(
+        PROG.event("  decode errors: " + ", ".join(
             f"{k} ×{v}" for k, v in
             sorted(walk["decode_errors"].items())))
-        print("  (HEIC/RAW usually means the decoder is missing on this "
-              "machine: pip install pillow-heif, then re-run the scanner "
-              "with --redo decode)")
+        PROG.event("  (HEIC/RAW usually means the decoder is missing on "
+                   "this machine: pip install pillow-heif, then re-run "
+                   "the scanner with --redo decode)")
     if errors:
-        print("Skipped with errors:")
+        PROG.event("Skipped with errors:")
         for k, v in sorted(errors.items(), key=lambda kv: -kv[1]):
-            print(f"  ×{v}  {k}")
-    print(f"AI stage: wrote {n} records to {args.out}; "
-          f"merge with: python3 photo-scan.py {args.root} --merge-ai {args.out}")
+            PROG.event(f"  ×{v}  {k}")
+    PROG.event(f"AI stage: wrote {n} records to {args.out}; "
+               f"merge with: python3 photo-scan.py {args.root} "
+               f"--merge-ai {args.out}")
     if walk["error"] is not None:
         sys.exit(f"sidecar walk failed partway: {walk['error']} "
                  f"(the records written above are valid but incomplete)")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        PROG.finish()
