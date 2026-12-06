@@ -135,7 +135,7 @@ class ProgressLine:
 
 PROG = ProgressLine()
 
-TOOL = "photo-scan.py/1.10"
+TOOL = "photo-scan.py/1.11"
 SCHEMA = "photo-sidecar/1"
 STAGE_VERSIONS = {"file": 1, "decode": 1, "exif": 1, "google": 1, "resolve": 1}
 STAGE_ORDER = ["file", "decode", "exif", "google", "resolve"]
@@ -882,12 +882,16 @@ def merge_ai(root, ai_file):
                f"into {root}…")
     n = 0
     n_rec = 0
+    n_bad = 0
     missing = []
     t_last = time.monotonic()
     for line in open(ai_file, encoding="utf-8"):
         line = line.strip()
         if not line: continue
-        rec = json.loads(line)
+        try:
+            rec = json.loads(line)
+        except Exception:
+            n_bad += 1; continue  # e.g. a record truncated mid-write
         n_rec += 1
         t_now = time.monotonic()
         if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
@@ -906,6 +910,11 @@ def merge_ai(root, ai_file):
         write_json_atomic(sp, sc); n += 1
     PROG.event(f"AI merge: {n} sidecars updated (all other stages "
                f"untouched)")
+    if n_bad:
+        PROG.event(f"  {n_bad} malformed record(s) skipped — a "
+                   f"truncated entry from an interrupted photo-ai run "
+                   f"is the usual cause; re-running photo-ai resumes "
+                   f"and redoes that photo")
     if n_rec == 0:
         PROG.event("  the AI results file contains no records — the "
                    "photo-ai run that produced it tagged nothing "
@@ -925,11 +934,15 @@ def merge_source(root, name, src_file):
                f"from {src_file} into {root}…")
     n = 0
     n_rec = 0
+    n_bad = 0
     t_last = time.monotonic()
     for line in open(src_file, encoding="utf-8"):
         line = line.strip()
         if not line: continue
-        rec = json.loads(line)
+        try:
+            rec = json.loads(line)
+        except Exception:
+            n_bad += 1; continue  # e.g. a record truncated mid-write
         n_rec += 1
         t_now = time.monotonic()
         if (t_now - t_last >= 5 or n_rec % 1000 == 0) and n_rec != total:
@@ -952,6 +965,9 @@ def merge_source(root, name, src_file):
     PROG.event(f"Source merge '{name}': {n} sidecars updated, resolve "
                f"re-run for those photos only; no image stage was "
                f"touched")
+    if n_bad:
+        PROG.event(f"  {n_bad} malformed record(s) skipped (truncated "
+                   f"entry?)")
 
 # ---------------- main ----------------
 

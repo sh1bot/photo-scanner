@@ -45,6 +45,14 @@ this stage (the scanner's --merge-ai overwrites the ai section).
 Incremental: photos whose sidecar already has ai.model == this run's
 model id are skipped unless --force.
 
+Resumable: the output file is the resume state. Unless --force, an
+existing --out is read back at startup: photos already recorded under
+this run's model id are skipped, a torn trailing record (a ^C that
+landed mid-write) is truncated away, and new records are appended.
+A run can therefore be stopped and restarted with the same command;
+only photos neither merged nor already recorded are redone. --force
+starts the output file fresh.
+
 Streaming: the sidecar walk runs on its own thread and tagging starts
 on its first finds, overlapping the walk and the detector load; the
 skip census (non-keeper / already tagged / undecodable) is therefore
@@ -96,7 +104,7 @@ class ProgressLine:
 
 PROG = ProgressLine()
 
-TOOL = "photo-ai.py/1.3"
+TOOL = "photo-ai.py/1.4"
 MODEL_ID = "grounding-dino-base+blip-base/1"
 DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
 mountains hills buildings houses roof windows doors road street bridge
@@ -262,8 +270,45 @@ def main():
         pass
     import queue, threading, time
     model_id = MODEL_ID if args.detector == "grounding-dino" else "stub/1"
+    # Resume state: records already in the output file under this
+    # run's model id. Unless --force, those photos are skipped and new
+    # records are appended, so a stopped run restarts where it left
+    # off. A torn trailing record (interrupted mid-write) is cut back
+    # to the last complete line.
+    resume = set()
+    resuming = False
+    if not args.force and os.path.exists(args.out):
+        resuming = True
+        data = open(args.out, "rb").read()
+        n_prior = 0
+        valid_len = 0
+        for raw in data.splitlines(keepends=True):
+            line = raw.strip()
+            if line:
+                try:
+                    rec = json.loads(line)
+                    if not isinstance(rec, dict) or "file" not in rec:
+                        raise ValueError("not a record")
+                except Exception:
+                    break
+                n_prior += 1
+                if rec.get("model") == model_id:
+                    resume.add(rec["file"])
+            valid_len += len(raw)
+        dropped = len(data) - valid_len
+        if dropped:
+            with open(args.out, "r+b") as fh:
+                fh.truncate(valid_len)
+        if n_prior or dropped:
+            PROG.event(f"Resuming from {args.out}: {n_prior} records "
+                       f"already written, {len(resume)} of them for "
+                       f"this model (those photos are skipped)"
+                       + (f"; dropped {dropped} bytes of a partial "
+                          f"trailing record" if dropped else ""))
+
     jobs_q = queue.Queue()
     walk = {"n_sidecars": 0, "n_keeper": 0, "n_tagged": 0, "n_decode": 0,
+            "n_resumed": 0,
             "decode_errors": {}, "queued": 0, "done": False,
             "stopped_early": False, "error": None}
 
@@ -299,6 +344,9 @@ def main():
                         de = walk["decode_errors"]
                         de[key] = de.get(key, 0) + 1
                         continue
+                    if resume and os.path.relpath(
+                            sp[:-len(".meta.json")], args.root) in resume:
+                        walk["n_resumed"] += 1; continue
                     if args.limit and walk["queued"] >= args.limit:
                         walk["stopped_early"] = True
                         return
@@ -347,7 +395,8 @@ def main():
         PROG.tick(f"  {done} attempted ({found})"
                   f" · {n} tagged, {n_err} skipped"
                   f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}{eta}")
-    with open(args.out, "w", encoding="utf-8") as fh:
+    with open(args.out, "a" if resuming else "w",
+              encoding="utf-8") as fh:
         while True:
             item = jobs_q.get()
             if item is None:
@@ -382,6 +431,8 @@ def main():
                f"{walk['n_keeper']} non-keeper, "
                f"{walk['n_tagged']} already tagged by this model, "
                f"{walk['n_decode']} undecodable"
+               + (f", {walk['n_resumed']} already in output file"
+                  if walk["n_resumed"] else "")
                + (" (walk stopped early: --limit reached)"
                   if walk["stopped_early"] else ""))
     if walk["decode_errors"]:
