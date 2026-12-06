@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""photo-ai.py — AI enrichment stage for canonical photo sidecars.
+
+Fills the `ai` section the scanner reserves: per-term coverage, centrality,
+confidence and derived role, plus a caption. Writes one JSONL line per
+photo, to be merged by the scanner (which regenerates `search_text`):
+
+  python3 photo-ai.py /path/to/photos --out ai-results.jsonl
+  python3 photo-scan.py /path/to/photos --merge-ai ai-results.jsonl
+
+By design it runs only on group KEEPERS (variant members inherit the
+keeper's tags — a resized copy shows the same scene, and tagging it again
+wastes GPU and can only disagree). Use --all to tag every photo.
+
+How a term gets its numbers (the clouds rule, made concrete):
+  - the detector returns boxes per vocabulary term;
+  - coverage   = box area / frame area (largest box for the term);
+  - centrality = 1 - distance of the box centre from the frame centre,
+                 normalised so 1.0 is dead-centre, 0.0 is a corner;
+  - role       = "subject"     if coverage >= 0.35, or
+                                 coverage >= 0.15 and centrality >= 0.70
+                 "prominent"   if coverage >= 0.08
+                 "incidental"  otherwise.
+  Raw coverage/centrality/confidence are stored in the sidecar, so the
+  role thresholds can be retuned later without re-running any model.
+
+Backends (--detector):
+  grounding-dino  (default) IDEA-Research/grounding-dino-base, open-vocab
+                  detection against --vocab terms; caption from
+                  Salesforce/blip-image-captioning-base. Runs in BF16 on
+                  CUDA (fits the 24GB 3090 with room to spare), FP32 on CPU.
+                  Requires: pip install torch transformers
+  stub          deterministic fake detector/captioner, for testing the
+                  pipeline end-to-end without any model download. The stub
+                  pretends "clouds" fills the top 55% of the frame and
+                  "wires" is a thin strip — it exists only to exercise the
+                  plumbing (keeper filtering, role math, JSONL, merge).
+
+Vocabulary: the default list covers the user's library (clouds, sky,
+trees, water, buildings, people, wires, ...). Override with --vocab
+terms.txt (one term per line) or --terms "clouds, trees, ..." — the
+vocabulary is a tuning knob, and re-running with a new one only redoes
+this stage (the scanner's --merge-ai overwrites the ai section).
+
+Incremental: photos whose sidecar already has ai.model == this run's
+model id are skipped unless --force.
+"""
+import argparse, json, math, os, sys, warnings
+
+TOOL = "photo-ai.py/1.0"
+MODEL_ID = "grounding-dino-base+blip-base/1"
+DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
+mountains hills buildings houses roof windows doors road street bridge
+cars people faces hands dogs cats birds wires poles fence sign text
+food table chair bed lamp window curtains snow rain fog smoke fire
+boats planes trains bicycle beach sand rocks field forest garden""".split()
+
+def role_for(coverage, centrality):
+    if coverage >= 0.35 or (coverage >= 0.15 and centrality >= 0.70):
+        return "subject"
+    if coverage >= 0.08:
+        return "prominent"
+    return "incidental"
+
+def box_metrics(box, w, h):
+    """box: (x0, y0, x1, y1) in pixels. Returns (coverage, centrality)."""
+    x0, y0, x1, y1 = box
+    coverage = max(0.0, (x1 - x0) * (y1 - y0) / (w * h))
+    cx, cy = (x0 + x1) / 2 / w, (y0 + y1) / 2 / h
+    dist = math.hypot(cx - 0.5, cy - 0.5) / math.hypot(0.5, 0.5)
+    return coverage, max(0.0, 1.0 - dist)
+
+def subjects_from_boxes(detections, w, h):
+    """detections: list of {term, box, score}. Best (largest) box per term."""
+    best = {}
+    for d in detections:
+        term = d["term"].lower()
+        cov, cen = box_metrics(d["box"], w, h)
+        if term not in best or cov > best[term]["coverage"]:
+            best[term] = {"term": term, "coverage": round(cov, 3),
+                          "centrality": round(cen, 3),
+                          "confidence": round(float(d["score"]), 3)}
+    out = []
+    for s in best.values():
+        s["role"] = role_for(s["coverage"], s["centrality"])
+        out.append(s)
+    return sorted(out, key=lambda s: -s["coverage"])
+
+# ---------------- detectors ----------------
+
+class StubDetector:
+    """Fake detector: clouds top 55% of frame, wires a thin strip."""
+    def detect(self, image, terms):
+        w, h = image.size
+        out = []
+        if "clouds" in terms:
+            out.append({"term": "clouds", "box": (0, 0, w, int(h * 0.55)),
+                        "score": 0.91})
+        if "wires" in terms:
+            out.append({"term": "wires", "box": (0, int(h * 0.2), w, int(h * 0.22)),
+                        "score": 0.72})
+        return out
+    def caption(self, image):
+        return "stub caption: clouds over a field"
+
+class GroundingDinoDetector:
+    def __init__(self):
+        import torch
+        from transformers import AutoModelForZeroShotObjectDetection, \
+            AutoProcessor, BlipProcessor, BlipForConditionalGeneration
+        self.torch = torch
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.processor = AutoProcessor.from_pretrained(
+            "IDEA-Research/grounding-dino-base")
+        self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
+            "IDEA-Research/grounding-dino-base", dtype=self.dtype).to(self.device)
+        self.cap_processor = BlipProcessor.from_pretrained(
+            "Salesforce/blip-image-captioning-base")
+        self.cap_model = BlipForConditionalGeneration.from_pretrained(
+            "Salesforce/blip-image-captioning-base",
+            dtype=self.dtype).to(self.device)
+
+    def _prep(self, inputs, model):
+        """Move processor inputs to the model's device AND dtype.
+        The processors emit float32 pixel values; with the model in
+        BF16 that fails deep inside torch with 'Input type (float) and
+        bias type (c10::BFloat16) should be the same'. Cast every
+        floating tensor to the model's actual parameter dtype."""
+        dtype = next(model.parameters()).dtype
+        out = {}
+        for k, v in inputs.items():
+            if hasattr(v, "to"):
+                out[k] = v.to(self.device, dtype) \
+                    if v.is_floating_point() else v.to(self.device)
+            else:
+                out[k] = v
+        return out
+
+    def detect(self, image, terms):
+        raw = self.processor(images=image, text=". ".join(terms) + ".",
+                             return_tensors="pt")
+        input_ids = raw["input_ids"]  # _prep returns a plain dict, and
+        inputs = self._prep(raw, self.model)  # post-processing needs this
+        with self.torch.no_grad():
+            out = self.model(**inputs)
+        # transformers renamed box_threshold -> threshold in newer
+        # versions; pass whichever the installed version accepts.
+        import inspect
+        params = inspect.signature(
+            self.processor.post_process_grounded_object_detection).parameters
+        kwargs = {}
+        if "box_threshold" in params:
+            kwargs["box_threshold"] = 0.35
+        elif "threshold" in params:
+            kwargs["threshold"] = 0.35
+        if "text_threshold" in params:
+            kwargs["text_threshold"] = 0.25
+        if "target_sizes" in params:
+            kwargs["target_sizes"] = [image.size[::-1]]
+        results = self.processor.post_process_grounded_object_detection(
+            out, input_ids, **kwargs)[0]
+        # transformers >= 4.51 deprecates "labels" (it will return integer
+        # ids in future); "text_labels" carries the string names.
+        labels = results["text_labels"] if "text_labels" in results \
+            else results["labels"]
+        dets = []
+        for score, label, box in zip(results["scores"], labels,
+                                     results["boxes"]):
+            dets.append({"term": label, "box": tuple(float(v) for v in box),
+                         "score": float(score)})
+        return dets
+
+    def caption(self, image):
+        inputs = self._prep(self.cap_processor(
+            images=image, return_tensors="pt"), self.cap_model)
+        with self.torch.no_grad():
+            ids = self.cap_model.generate(**inputs, max_length=40)
+        return self.cap_processor.decode(ids[0], skip_special_tokens=True)
+
+# ---------------- main ----------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("root")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--detector", choices=["grounding-dino", "stub"],
+                    default="grounding-dino")
+    ap.add_argument("--vocab")
+    ap.add_argument("--terms")
+    ap.add_argument("--all", action="store_true",
+                    help="tag every photo, not just group keepers")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--limit", type=int)
+    args = ap.parse_args()
+    # Same benign Pillow warning the scanner suppresses: malformed extra
+    # EXIF/TIFF tags in some files. The image still opens and tags fine.
+    warnings.filterwarnings("ignore", message="Metadata Warning.*",
+                            category=UserWarning)
+
+    if args.terms:
+        vocab = [t.strip().lower() for t in args.terms.split(",") if t.strip()]
+    elif args.vocab:
+        vocab = [l.strip().lower() for l in open(args.vocab)
+                 if l.strip() and not l.startswith("#")]
+    else:
+        vocab = DEFAULT_VOCAB
+
+    from PIL import Image, ImageOps
+    import time
+    t_boot = time.monotonic()
+    print(f"Loading detector ({args.detector}) — model download/load "
+          f"can take a while on first run…", flush=True)
+    detector = (StubDetector() if args.detector == "stub"
+                else GroundingDinoDetector())
+    model_id = MODEL_ID if args.detector == "grounding-dino" else "stub/1"
+    print(f"Detector ready in {time.monotonic() - t_boot:.0f}s; "
+          f"scanning sidecars under {args.root}…", flush=True)
+
+    jobs = []
+    n_sidecars = n_keeper = n_tagged = n_decode = 0
+    decode_errors = {}
+    walk_state = {"t_last": time.monotonic()}
+    for dirpath, _d, files in os.walk(args.root):
+        _d[:] = [d for d in _d if d != ".sidecar-purgatory"]
+        for f in sorted(files):
+            if not f.endswith(".meta.json"):
+                continue
+            n_sidecars += 1
+            t_now = time.monotonic()
+            if t_now - walk_state["t_last"] >= 5:
+                walk_state["t_last"] = t_now
+                print(f"  …{n_sidecars} sidecars read, "
+                      f"{len(jobs)} to tag so far", flush=True)
+            sp = os.path.join(dirpath, f)
+            try: sc = json.load(open(sp, encoding="utf-8"))
+            except Exception: continue
+            if not args.all:
+                cr = sc.get("crossrefs", {})
+                if "variant_group" in cr and not cr.get("is_keeper"):
+                    n_keeper += 1; continue
+            if not args.force and (sc.get("ai") or {}).get("model") == model_id:
+                n_tagged += 1; continue
+            err = sc.get("image", {}).get("decode_error")
+            if err:
+                n_decode += 1
+                key = err.split(":")[0]
+                decode_errors[key] = decode_errors.get(key, 0) + 1
+                continue
+            photo = sp[:-len(".meta.json")]
+            jobs.append((photo, sc))
+    print(f"Sidecars found: {n_sidecars} · skipped: {n_keeper} non-keeper, "
+          f"{n_tagged} already tagged by this model, "
+          f"{n_decode} undecodable", flush=True)
+    if decode_errors:
+        print("  decode errors: " + ", ".join(
+            f"{k} ×{v}" for k, v in sorted(decode_errors.items())))
+        print("  (HEIC/RAW usually means the decoder is missing on this "
+              "machine: pip install pillow-heif, then re-run the scanner "
+              "with --redo decode)")
+    if args.limit:
+        jobs = jobs[:args.limit]
+    print(f"AI stage: {len(jobs)} photos to tag "
+          f"({args.detector}, model {model_id})", flush=True)
+
+    n = 0
+    done = 0
+    errors = {}
+    import time
+    t_start = time.monotonic()
+    state = {"t_last": t_start}
+    def fd(s):
+        s = int(max(0, s)); h, r = divmod(s, 3600)
+        m, s2 = divmod(r, 60)
+        return f"{h}:{m:02d}:{s2:02d}" if h else f"{m}:{s2:02d}"
+    def progress():
+        t_now = time.monotonic()
+        if t_now - state["t_last"] < 5 and done != len(jobs):
+            return
+        state["t_last"] = t_now
+        elapsed = t_now - t_start
+        rate = done / elapsed if elapsed else 0
+        eta = (len(jobs) - done) / rate if rate else 0
+        n_err = sum(errors.values())
+        print(f"  {done}/{len(jobs)} ({100.0 * done / len(jobs):.1f}%)"
+              f" · {n} tagged, {n_err} skipped"
+              f" · {rate:.1f} photos/s · elapsed {fd(elapsed)}"
+              f" · ETA {fd(eta)}", flush=True)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        for photo, sc in jobs:
+            try:
+                with Image.open(photo) as img:
+                    img = ImageOps.exif_transpose(img).convert("RGB")
+                    w, h = img.size
+                    dets = detector.detect(img, vocab)
+                    cap = detector.caption(img)
+            except Exception as e:
+                key = str(e)[:250]
+                errors[key] = errors.get(key, 0) + 1
+                if errors[key] <= 3:
+                    print(f"  skip {photo}: {e}")
+                done += 1
+                progress()
+                continue
+            rel = os.path.relpath(photo, args.root)
+            rec = {"file": rel, "model": model_id,
+                   "subjects": subjects_from_boxes(dets, w, h),
+                   "caption": cap}
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+            n += 1
+            done += 1
+            progress()
+    if errors:
+        print("Skipped with errors:")
+        for k, v in sorted(errors.items(), key=lambda kv: -kv[1]):
+            print(f"  ×{v}  {k}")
+    print(f"AI stage: wrote {n} records to {args.out}; "
+          f"merge with: python3 photo-scan.py {args.root} --merge-ai {args.out}")
+
+if __name__ == "__main__":
+    main()
