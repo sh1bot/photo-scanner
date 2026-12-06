@@ -56,9 +56,13 @@ starts the output file fresh.
 Streaming: the sidecar walk runs on its own thread and tagging starts
 on its first finds, overlapping the walk and the detector load; the
 skip census (non-keeper / already tagged / undecodable) is therefore
-reported at the end of the run instead of up front.
+reported at the end of the run instead of up front. The walk reports
+its own progress every 5s (sidecars scanned, jobs queued, skipped so
+far), so the run is visibly alive while the detector loads — the walk
+over a network mount can take minutes, and it used to print nothing
+at all in that window.
 """
-import argparse, json, math, os, sys, warnings
+import argparse, json, math, os, sys, threading, warnings
 
 class ProgressLine:
     """In-place progress reporting.
@@ -78,33 +82,40 @@ class ProgressLine:
         self.tty = sys.stdout.isatty()
         self.text = None
         self.live = False
+        # The walk thread and the main thread both write progress, so
+        # every write is serialised. RLock because event() calls
+        # finish() while holding it.
+        self.lock = threading.RLock()
 
     def tick(self, text):
-        self.text = text
-        if self.tty:
-            sys.stdout.write("\r" + text + "\x1b[K")
-            sys.stdout.flush()
-            self.live = True
-        else:
-            print(text, flush=True)
+        with self.lock:
+            self.text = text
+            if self.tty:
+                sys.stdout.write("\r" + text + "\x1b[K")
+                sys.stdout.flush()
+                self.live = True
+            else:
+                print(text, flush=True)
 
     def finish(self):
-        try:
-            if self.live:
-                sys.stdout.write("\r" + (self.text or "") + "\x1b[K\n")
-                sys.stdout.flush()
-                self.live = False
-        except Exception:
-            pass
+        with self.lock:
+            try:
+                if self.live:
+                    sys.stdout.write("\r" + (self.text or "") + "\x1b[K\n")
+                    sys.stdout.flush()
+                    self.live = False
+            except Exception:
+                pass
 
     def event(self, text):
-        self.finish()
-        print(text, flush=True)
+        with self.lock:
+            self.finish()
+            print(text, flush=True)
 
 
 PROG = ProgressLine()
 
-TOOL = "photo-ai.py/1.4"
+TOOL = "photo-ai.py/1.5"
 MODEL_ID = "grounding-dino-base+blip-base/1"
 DEFAULT_VOCAB = """clouds sky sun moon stars trees grass flowers water sea lake river
 mountains hills buildings houses roof windows doors road street bridge
@@ -320,6 +331,7 @@ def main():
         main thread overlaps the walk too. A job queued here is final:
         every filter is a per-sidecar decision, so nothing later in the
         walk can revoke it."""
+        t_last = time.monotonic()
         try:
             for dirpath, _d, files in os.walk(args.root):
                 _d[:] = [d for d in _d if d != ".sidecar-purgatory"]
@@ -327,6 +339,17 @@ def main():
                     if not f.endswith(".meta.json"):
                         continue
                     walk["n_sidecars"] += 1
+                    # The walk is the only thing running while the
+                    # detector loads, and over a network mount it can
+                    # take minutes — report it, or the run looks dead.
+                    t_now = time.monotonic()
+                    if t_now - t_last >= 5:
+                        t_last = t_now
+                        n_skip = (walk["n_keeper"] + walk["n_tagged"]
+                                  + walk["n_decode"])
+                        PROG.tick(f"  walk: {walk['n_sidecars']} sidecars "
+                                  f"scanned, {walk['queued']} jobs queued, "
+                                  f"{n_skip} skipped…")
                     sp = os.path.join(dirpath, f)
                     try: sc = json.load(open(sp, encoding="utf-8"))
                     except Exception: continue
