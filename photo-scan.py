@@ -91,7 +91,7 @@ try:
 except ImportError:
     pass
 
-TOOL = "photo-scan.py/1.5"
+TOOL = "photo-scan.py/1.6"
 SCHEMA = "photo-sidecar/1"
 STAGE_VERSIONS = {"file": 1, "decode": 1, "exif": 1, "google": 1, "resolve": 1}
 STAGE_ORDER = ["file", "decode", "exif", "google", "resolve"]
@@ -607,132 +607,205 @@ class DSU:
         if ra != rb: self.p[ra] = rb
 
 def group_pass(root, pdir=None):
-    records = {}
+    # Lean two-pass grouping. Pass 1 keeps only a small record per
+    # photo (hashes, phash, dimensions, name, size) — enough for every
+    # grouping/ranking decision. Full sidecars are loaded in pass 2,
+    # only for photos that actually land in a group. The previous
+    # implementation held every parsed sidecar, plus a set of all
+    # candidate pairs, in memory at once; at library scale that is
+    # what got the process OOM-killed mid-grouping.
+    print("Grouping: scanning sidecars (light pass)…", flush=True)
+    light = []
+    t_last = time.monotonic()
     for dirpath, _d, files in os.walk(root):
         if pdir and os.path.abspath(dirpath) == os.path.abspath(pdir):
             continue  # detached sidecars are not group members
         for f in files:
-            if f.endswith(".meta.json"):
-                p = os.path.join(dirpath, f)
-                try: records[p] = json.load(open(p, encoding="utf-8"))
-                except Exception: pass
-    keys = list(records)
+            if not f.endswith(".meta.json"):
+                continue
+            p = os.path.join(dirpath, f)
+            try:
+                sc = json.load(open(p, encoding="utf-8"))
+            except Exception:
+                continue
+            im = sc.get("image", {}); fl = sc.get("file", {})
+            light.append({
+                "sp": p,
+                "pixel": im.get("pixel_sha256"),
+                "phash": (sc.get("fingerprint") or {}).get("phash"),
+                "w": im.get("width"), "h": im.get("height"),
+                "mp": im.get("megapixels") or 0,
+                "camera": 1 if im.get("camera") else 0,
+                "name": fl.get("name")
+                        or os.path.basename(p)[:-len(".meta.json")],
+                "size": fl.get("size") or 0})
+            t_now = time.monotonic()
+            if t_now - t_last >= 5:
+                t_last = t_now
+                print(f"  grouping: {len(light)} sidecars scanned…",
+                      flush=True)
+    print(f"Grouping: {len(light)} sidecars scanned; "
+          f"comparing fingerprints…", flush=True)
     dsu = DSU()
-    by_pixel = collections.defaultdict(list)
-    for k in keys:
-        ph = records[k].get("image", {}).get("pixel_sha256")
-        if ph: by_pixel[ph].append(k)
-    for _h, ks in by_pixel.items():
-        for other in ks[1:]: dsu.union(ks[0], other)
+    by_pixel = {}
+    for i, L in enumerate(light):
+        if L["pixel"]:
+            j = by_pixel.setdefault(L["pixel"], i)
+            if j != i:
+                dsu.union(j, i)
     bands = collections.defaultdict(list)
-    for k in keys:
-        fp = records[k].get("fingerprint", {}).get("phash")
+    for i, L in enumerate(light):
+        fp = L["phash"]
         if fp:
-            for i in range(16): bands[(i, fp[i])].append(k)
-    seen = set()
-    for _b, ks in bands.items():
-        for i in range(len(ks)):
-            for j in range(i + 1, len(ks)):
-                pair = (ks[i], ks[j])
-                if pair in seen: continue
-                seen.add(pair)
-                a, b = records[ks[i]], records[ks[j]]
-                ia, ib = a.get("image", {}), b.get("image", {})
-                if not ia.get("width") or not ib.get("width"): continue
-                ra = ia["width"] / ia["height"]; rb = ib["width"] / ib["height"]
-                if abs(ra - rb) / max(ra, rb) > 0.02: continue
-                if hamming_hex(a["fingerprint"]["phash"],
-                               b["fingerprint"]["phash"]) <= 10:
-                    dsu.union(ks[i], ks[j])
+            for b in range(16):
+                bands[(b, fp[b])].append(i)
+    n_pairs = 0
+    t_last = time.monotonic()
+    for ks in bands.values():
+        for a in range(len(ks)):
+            for b in range(a + 1, len(ks)):
+                i, j = ks[a], ks[b]
+                n_pairs += 1
+                if n_pairs & 4095 == 0:
+                    t_now = time.monotonic()
+                    if t_now - t_last >= 5:
+                        t_last = t_now
+                        print(f"  grouping: {n_pairs} candidate pairs "
+                              f"checked…", flush=True)
+                # Already in one group (exact-pixel union, or an
+                # earlier band): no need to measure again. This
+                # replaces the old all-pairs seen-set, which grew
+                # without bound.
+                if dsu.find(i) == dsu.find(j):
+                    continue
+                ia, ib = light[i], light[j]
+                if not ia["w"] or not ib["w"]:
+                    continue
+                ra = ia["w"] / ia["h"]; rb = ib["w"] / ib["h"]
+                if abs(ra - rb) / max(ra, rb) > 0.02:
+                    continue
+                if hamming_hex(ia["phash"], ib["phash"]) <= 10:
+                    dsu.union(i, j)
     groups = collections.defaultdict(list)
-    for k in keys: groups[dsu.find(k)].append(k)
+    for i in range(len(light)):
+        groups[dsu.find(i)].append(i)
     multi = [sorted(v) for v in groups.values() if len(v) > 1]
     multi.sort(key=lambda v: v[0])
-    def rank_key(k):
-        sc = records[k]; im = sc.get("image", {})
-        ext = os.path.splitext(sc["file"]["name"])[1].lower()
-        return (-(im.get("megapixels") or 0), -FORMAT_QUALITY.get(ext, 0),
-                0 if im.get("camera") else 1,
-                copy_name_penalty(sc["file"]["name"]),
-                -sc["file"]["size"])
+
+    def rank_key(i):
+        L = light[i]
+        ext = os.path.splitext(L["name"])[1].lower()
+        return (-L["mp"], -FORMAT_QUALITY.get(ext, 0),
+                0 if L["camera"] else 1,
+                copy_name_penalty(L["name"]), -L["size"])
+
     changed = 0
     inherited = 0
     meta_inherited = 0
+    print(f"Grouping: writing {len(multi)} variant groups…", flush=True)
+    t_last = time.monotonic()
     for idx, members in enumerate(multi, 1):
+        t_now = time.monotonic()
+        if t_now - t_last >= 5:
+            t_last = t_now
+            print(f"  grouping: {idx - 1}/{len(multi)} groups written…",
+                  flush=True)
         gid = f"vg-{idx:05d}"
         ranked = sorted(members, key=rank_key)
-        # If the keeper has no AI tags but a sibling does (typically the
-        # previous keeper, after a ranking change), hand the tags over:
-        # the group shows one scene, so the work transfers rather than
-        # being redone. The donor keeps its copy; nothing is removed.
-        keeper_sc = records[ranked[0]]
-        if not keeper_sc.get("ai"):
-            for donor_k in ranked[1:]:
-                donor = records[donor_k]
-                if donor.get("ai"):
-                    keeper_sc["ai"] = json.loads(json.dumps(donor["ai"]))
-                    keeper_sc["search_text"] = search_text(keeper_sc)
-                    keeper_sc.setdefault("stages", {})["ai"] = {
-                        "tool": donor["ai"].get("model", "unknown"),
-                        "done_at": now_iso(),
-                        "inherited_from": os.path.relpath(
-                            donor_k[:-len(".meta.json")], root)}
-                    inherited += 1
-                    break
-        # Variant metadata inheritance: if the keeper's own sources
-        # yielded no geo (or no capture time) — e.g. an editor stripped
-        # the GPS from the copy that won the ranking — borrow the best
-        # sibling's harvest as an extra source named "variant:<file>"
-        # and re-resolve. Provenance is preserved: the value's source
-        # names the sibling, and a conflicting keeper value would keep
-        # the sibling's as an alternative instead. Idempotent: the
-        # injected source is stable across re-runs.
-        need_geo = not (keeper_sc.get("geo") or {}).get("lat")
-        need_taken = not (keeper_sc.get("capture") or {}).get("taken_at")
-        if need_geo or need_taken:
-            injected = {}
-            for donor_k in ranked[1:]:
-                if not (need_geo or need_taken):
-                    break
-                donor = records[donor_k]
-                rel = os.path.relpath(donor_k[:-len(".meta.json")], root)
-                for kind in ("exif", "google"):
-                    srcd = (donor.get("sources") or {}).get(kind)
-                    if not srcd:
+        # Pass 2: full sidecars for this group's members only.
+        full = {}
+        for i in ranked:
+            try:
+                full[i] = json.load(open(light[i]["sp"],
+                                         encoding="utf-8"))
+            except Exception:
+                full[i] = None
+        keeper_sc = full[ranked[0]]
+        if keeper_sc is not None:
+            # If the keeper has no AI tags but a sibling does
+            # (typically the previous keeper, after a ranking change),
+            # hand the tags over: the group shows one scene, so the
+            # work transfers rather than being redone. The donor keeps
+            # its copy; nothing is removed.
+            if not keeper_sc.get("ai"):
+                for donor_i in ranked[1:]:
+                    donor = full[donor_i]
+                    if donor and donor.get("ai"):
+                        keeper_sc["ai"] = json.loads(
+                            json.dumps(donor["ai"]))
+                        keeper_sc["search_text"] = search_text(keeper_sc)
+                        keeper_sc.setdefault("stages", {})["ai"] = {
+                            "tool": donor["ai"].get("model", "unknown"),
+                            "done_at": now_iso(),
+                            "inherited_from": os.path.relpath(
+                                light[donor_i]["sp"][:-len(".meta.json")],
+                                root)}
+                        inherited += 1
+                        break
+            # Variant metadata inheritance: if the keeper's own
+            # sources yielded no geo (or no capture time) — e.g. an
+            # editor stripped the GPS from the copy that won the
+            # ranking — borrow the best sibling's harvest as an extra
+            # source named "variant:<file>" and re-resolve. Provenance
+            # is preserved: the value's source names the sibling, and
+            # a conflicting keeper value would keep the sibling's as
+            # an alternative instead. Idempotent: the injected source
+            # is stable across re-runs.
+            need_geo = not (keeper_sc.get("geo") or {}).get("lat")
+            need_taken = not (keeper_sc.get("capture")
+                              or {}).get("taken_at")
+            if need_geo or need_taken:
+                injected = {}
+                for donor_i in ranked[1:]:
+                    if not (need_geo or need_taken):
+                        break
+                    donor = full[donor_i]
+                    if not donor:
                         continue
-                    harvest = injected.setdefault(f"variant:{rel}",
-                                                  {"_kind": kind})
-                    if need_geo and srcd.get("geo"):
-                        harvest["geo"] = json.loads(
-                            json.dumps(srcd["geo"]))
-                        need_geo = False
-                    if need_taken and (srcd.get("taken_raw")
-                                       or srcd.get("taken_at")
-                                       or srcd.get("taken_iso")):
-                        for tk in ("taken_raw", "taken_at", "taken_iso"):
-                            if srcd.get(tk):
-                                harvest[tk] = srcd[tk]
-                        need_taken = False
-                    for extra in ("description", "people"):
-                        if srcd.get(extra) and extra not in harvest:
-                            harvest[extra] = json.loads(
-                                json.dumps(srcd[extra]))
-            injected = {k: v for k, v in injected.items() if len(v) > 1}
-            if injected:
-                keeper_sc.setdefault("sources", {}).update(injected)
-                resolve(keeper_sc)
-                keeper_sc.setdefault("stages", {})["resolve"] = {
-                    "version": STAGE_VERSIONS["resolve"],
-                    "done_at": now_iso(), "signature": "sources"}
-                meta_inherited += 1
-        for rank, k in enumerate(ranked):
-            sc = records[k]
-            others = [os.path.relpath(o[:-len(".meta.json")], root)
-                      for o in ranked if o != k]
+                    rel = os.path.relpath(
+                        light[donor_i]["sp"][:-len(".meta.json")], root)
+                    for kind in ("exif", "google"):
+                        srcd = (donor.get("sources") or {}).get(kind)
+                        if not srcd:
+                            continue
+                        harvest = injected.setdefault(f"variant:{rel}",
+                                                      {"_kind": kind})
+                        if need_geo and srcd.get("geo"):
+                            harvest["geo"] = json.loads(
+                                json.dumps(srcd["geo"]))
+                            need_geo = False
+                        if need_taken and (srcd.get("taken_raw")
+                                           or srcd.get("taken_at")
+                                           or srcd.get("taken_iso")):
+                            for tk in ("taken_raw", "taken_at",
+                                       "taken_iso"):
+                                if srcd.get(tk):
+                                    harvest[tk] = srcd[tk]
+                            need_taken = False
+                        for extra in ("description", "people"):
+                            if srcd.get(extra) and extra not in harvest:
+                                harvest[extra] = json.loads(
+                                    json.dumps(srcd[extra]))
+                injected = {k: v for k, v in injected.items()
+                            if len(v) > 1}
+                if injected:
+                    keeper_sc.setdefault("sources", {}).update(injected)
+                    resolve(keeper_sc)
+                    keeper_sc.setdefault("stages", {})["resolve"] = {
+                        "version": STAGE_VERSIONS["resolve"],
+                        "done_at": now_iso(), "signature": "sources"}
+                    meta_inherited += 1
+        for rank, i in enumerate(ranked):
+            sc = full[i]
+            if sc is None:
+                continue
+            others = [os.path.relpath(light[o]["sp"][:-len(".meta.json")],
+                                      root)
+                      for o in ranked if o != i]
             sc.setdefault("crossrefs", {}).update(
                 {"variant_group": gid, "variant_rank": rank,
                  "is_keeper": rank == 0, "variants": others})
-            write_json_atomic(k, sc); changed += 1
+            write_json_atomic(light[i]["sp"], sc); changed += 1
     print(f"Grouping: {len(multi)} variant groups, "
           f"{sum(len(m) for m in multi)} photos grouped, "
           f"{changed} sidecars updated (other sections untouched)"
