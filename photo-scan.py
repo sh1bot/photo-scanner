@@ -274,13 +274,21 @@ def _richness(sc):
 
 def sweep_orphans(root, pdir, dry_run):
     """Move sidecars whose photo is gone into purgatory, keyed by hash."""
+    print("Sweeping for orphaned sidecars…", flush=True)
     moved = 0
+    checked = 0
+    t_last = time.monotonic()
     for dirpath, dirs, files in os.walk(root):
         if os.path.abspath(dirpath) == os.path.abspath(pdir):
             dirs[:] = []; continue
         for f in files:
             if not f.endswith(".meta.json"):
                 continue
+            checked += 1
+            t_now = time.monotonic()
+            if t_now - t_last >= 5:
+                t_last = t_now
+                print(f"  sweep: {checked} sidecars checked…", flush=True)
             sp = os.path.join(dirpath, f)
             photo = sp[:-len(".meta.json")]
             if os.path.exists(photo):
@@ -318,13 +326,21 @@ def purgatory_lookup(pdir, digest):
 def build_live_index(root, pdir):
     """Map file SHA-256 -> sidecar path for every sidecar still attached
     to an existing photo (richest sidecar wins per hash)."""
+    print("Building live index of existing sidecars…", flush=True)
     index = {}
+    checked = 0
+    t_last = time.monotonic()
     for dirpath, dirs, files in os.walk(root):
         if pdir and os.path.abspath(dirpath) == os.path.abspath(pdir):
             dirs[:] = []; continue
         for f in files:
             if not f.endswith(".meta.json"):
                 continue
+            checked += 1
+            t_now = time.monotonic()
+            if t_now - t_last >= 5:
+                t_last = t_now
+                print(f"  index: {checked} sidecars read…", flush=True)
             sp = os.path.join(dirpath, f)
             if not os.path.exists(sp[:-len(".meta.json")]):
                 continue  # orphan; the sweep's business, not the index's
@@ -917,6 +933,7 @@ def main():
         print(f"Live index: {len(index)} hashed sidecars available "
               f"for adoption")
     # Counting pass (names only, no file reads) so progress has a total.
+    print("Counting photos…", flush=True)
     total = 0
     for dirpath, _dirs, files in os.walk(root):
         if pdir and os.path.abspath(dirpath) == pdir:
